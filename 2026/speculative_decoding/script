@@ -1,0 +1,491 @@
+How LLMs Get Faster Without Changing Their Answers | Speculative Decoding
+
+### [Scene 0: Autoregressive decoding]
+
+How AI models get faster without changing their answers.
+
+To write one token, a large language model runs through every layer.
+
+Then it does it again. And again.
+
+One expensive forward pass. One token. Every time.
+
+Each pass produces a probability distribution over the next token.
+
+We sample one token, add it to the sequence, and feed it back in.
+
+That is autoregressive decoding: the next token cannot be written until all preceding ones are available.
+
+But when the tokens are already known, the model can score every position in parallel in a single forward pass.
+
+That pass is called parallel prefill.
+
+However, prefill only helps when we already have the tokens.
+
+What if a cheap model guessed them for us?
+
+We let a smaller draft model guess several tokens ahead.
+
+Here, our draft model proposes five tokens.
+
+The target then scores all five positions in a single forward pass.
+
+We then test the proposed tokens from left to right, stopping at the first rejection.
+
+Say we accept the first three tokens, but reject the fourth.
+
+At the first rejection, we sample a correction token and discard the rest.
+
+That is speculative decoding: a cheap draft, then one target pass that verifies many tokens.
+
+The speedup depends on how many of those candidates survive that one target pass.
+
+If all K drafts are accepted, one target verification yields those K tokens plus one extra token from the target.
+
+For our five drafts, that is six tokens from one target-model verification.
+
+That is not a sixfold wall-clock speedup.
+
+The draft still has a cost.
+
+But if the draft is cheap enough, we still get a speedup.
+
+Even in the worst case—when the first candidate is rejected—we still generate at least one token per pass through the large model.
+
+The large, powerful model is the target; the small, efficient one is the draft.
+
+### [Scene 1: Rejection Sampling]
+
+However, the draft model's distribution q is not the target model's distribution p.
+
+How do we accept its guesses without changing the target's sampling distribution?
+
+Suppose that each token can only be one of four options: cat, dog, bear, or cow.
+
+Above is the token probability from the target model.
+
+Below is the token probability from the draft model.
+
+In this example, the draft assigns more probability to “cat” and “cow” than the target does.
+
+At the same time, it assigns less probability to “dog” and “bear” than the target does.
+
+Even though q differs from p, we want the final sampling process to have the same distribution as sampling from the target alone.
+
+One idea is to accept the candidate token only if it matches the most probable token according to the target model.
+
+That is, we only accept if the draft model proposes a cat token.
+
+That would reject every dog, bear, and cow, even when the target model still wants them.
+
+It also accepts too many cats.
+
+Imagine drawing from the draft 100 times.
+
+Following the token probability q(x), we may get 50 cats, 20 dogs, 10 bears, and 20 cows.
+
+Half are cats.
+
+But the target assigns cats only 40 percent.
+
+Keeping every proposed cat would overshoot the target's 40 percent and fail to reproduce its behavior.
+
+To balance the overall distribution, we should accept the cat token 80 percent of the time.
+
+More precisely, we accept the proposed cat token with the probability p(x) divided by q(x).
+
+We apply the same ratio to every token the draft proposes.
+
+For the cow token, the draft assigns 0.2 while the target assigns only 0.1.
+
+So for every cow token the draft proposes, we accept only half.
+
+Now, let's look at the dog token.
+
+Following the formula, we should accept the dog token with probability 1.5 and accept the bear token with probability 2.
+
+But wait a minute.
+
+The acceptance probability cannot exceed 100 percent.
+
+So we cap the ratio at one.
+
+The acceptance probability is simply the minimum of 1 and p(x) divided by q(x).
+
+For “dog” and “bear,” p(x) is larger than q(x).
+
+This means that "dog" and "bear" tokens are rare in the draft model, so every occurrence proposed by the draft should be accepted.
+
+But what happens when we reject a token?
+
+We cannot sample directly from the target distribution p(x) after rejection, because some of the probability mass has already been accepted via the draft model.
+
+After a rejection, we need to sample from the leftover target mass, the part the accepted drafts did not cover.
+
+Let's first compute the probability mass already accepted.
+
+The draft proposes the token x with probability q(x); we then accept it with probability the minimum of 1 and p(x)/q(x).
+
+Multiply those two, and the accepted mass is the minimum of p(x) and q(x).
+
+That is the overlap.
+
+The more the two distributions overlap, the more drafts we accept.
+
+Now we can determine the remaining probability mass not covered by the draft model's accepted proposals.
+
+It is the target probability mass p(x) minus the overlap.
+
+To simplify the expression, let's break it down into two cases: one where p(x) is greater than q(x), and one where p(x) is less than or equal to q(x).
+
+We see that the remaining probability mass is simply the maximum of p minus q and zero.
+
+We renormalize the correction mass into a probability distribution.
+
+When a candidate token is rejected, we sample from this correction distribution.
+
+In our example, it's 50% for the dog token and 50% for the bear token.
+
+The draft was short 0.1 on both dog and bear.
+
+Together, this acceptance rule and this correction distribution preserve the target model's distribution exactly.
+
+But the speedup still depends on how long the accepted tokens survive before the first rejection.
+
+### [Scene 2: Draft trees]
+
+The longer an accepted draft sequence, the greater the speedup.
+
+So our next goal is to make the draft less brittle.
+
+When drafting ahead, the simplest strategy is to have the draft model generate a single continuation.
+
+That is a sequence of tokens.
+
+Then we run the target once to verify it.
+
+But as soon as a candidate token is rejected, we discard every token after it.
+
+We then draft a new candidate sequence and evaluate it with the target model.
+
+This is linear drafting: propose one path, verify it, and repeat.
+
+Its weakness is brittle progress—one early rejection discards every later guess on that path.
+
+Since the three attempts share the same prefix, we can merge them into a single draft tree.
+
+The target verifies the tree in parallel, and decoding commits the longest accepted prefix along a valid branch.
+
+With several branches, at least one is likely to match the target model for several tokens, so each verification makes more progress.
+
+But how can we efficiently verify an entire tree of possible token continuations with just one forward pass through the target model?
+
+First, we flatten the tree structure by listing all its tokens in a single sequence.
+
+In a flattened sequence, ordinary causal attention runs into problems.
+
+It allows each token to attend to all tokens that come before it in the sequence.
+
+But in a tree, some of these earlier tokens might not be true ancestors—they could belong to completely different branches.
+
+This means that information could leak between unrelated paths.
+
+To stop that leak, we modify the attention mask so that each token attends only to its own ancestors in the tree.
+
+That is, every token attends only to the path from the root to itself.
+
+For example, here the token "jumps" attends only to the token "fox" and itself, excluding the other two tokens.
+
+This lets the target verify the entire tree in a single forward pass.
+
+Each candidate path is preserved in the flattened sequence by its own attention mask.
+
+A tree makes each target verification more robust by preserving alternative branches.
+
+### [Scene 3: Medusa]
+
+Yet that tree still needs a separate draft model running beside the target.
+
+During serving, the draft has to be replaced whenever the target changes, and it must share the target's tokenizer and vocabulary.
+
+And it must fit in memory alongside the target, competing for the same resources.
+
+What if the target could draft from its own hidden states instead, without serving a second model?
+
+Let's revisit inference in a modern language model.
+
+Given input tokens, we first convert each token into an embedding vector, called a token embedding.
+
+These embeddings pass through a sequence of transformer blocks.
+
+At the end, we obtain a set of final hidden states, one per token.
+
+The final hidden state captures all the contextual information from the input tokens up to this point.
+
+We then pass each one through a linear transformation known as the output projection layer.
+
+This produces a raw score — called a "logit"—for each possible token in the vocabulary.
+
+The logits are then passed through a softmax, yielding a probability distribution over all possible next tokens.
+
+From this distribution, we sample the next token.
+
+And then, the cycle repeats.
+
+Add the new token, embed it, run another forward pass, project, sample, continue.
+
+The output projection is the language-model head, or LM head.
+
+Softmax then turns its logits into probabilities.
+
+As we've discussed, generating tokens sequentially—using the standard autoregressive approach—is inherently slow.
+
+Generating each token requires a full pass through the target model.
+
+Here's the trick: instead of a second draft model, Medusa simply attaches multiple lightweight heads to the target's final hidden state.
+
+Each head predicts future tokens at different positions.
+
+A head here is parametrized by an MLP with a skip connection.
+
+Each of these heads produces its own token probability distribution, allowing the model to predict several future token positions in parallel.
+
+We take several high-probability candidates from the heads and combine them into a sparse tree of continuations.
+
+As with SpecInfer, we can verify all these candidates in a single forward pass through the target model using tree attention.
+
+With standard rejection sampling, this stays lossless.
+
+Medusa also offers typical acceptance, which accepts more drafts but no longer exactly matches the target distribution.
+
+The Medusa heads form a lightweight draft module attached to the target, reusing its hidden state instead of running a second model backbone.
+
+But those heads are attached only after pretraining the main target model.
+
+Why not include multi-token prediction in the original training objective from the start?
+
+This is known as multi-token prediction, or MTP.
+
+With MTP, a single final hidden state branches out into multiple parallel token predictions—each prediction head dedicated to a specific future position.
+
+But these predictions are independent.
+
+Each head predicts its own token without seeing what the others have chosen.
+
+DeepSeek-V3's fix is to chain its MTP modules, so each extra token can see the one before it.
+
+Each prediction module conditions on previous predictions, so drafted tokens for position t+2 can depend on what was guessed for t+1.
+
+The result preserves a causal chain across prediction depths.
+
+### [Scene 4: MTP and EAGLE]
+
+Each chained module takes the target's hidden state and the embedding of the previously drafted token.
+
+Each is normalized, then concatenated and linearly projected.
+
+The projected vector then passes through a Transformer block.
+
+The modules run in sequence, so each extra token can see the one before it.
+
+During training, the MTP heads add an auxiliary loss that helps the model learn from more tokens and look ahead.
+
+At inference, DeepSeek-V3 keeps only one MTP module, and the main model verifies that extra token in parallel.
+
+This approach achieves an 85-to-90-percent acceptance rate for the extra token across generation topics, and 1.8 times the tokens per second.
+
+MTP's win is that lookahead is learned during pretraining.
+
+But the number of extra future token predictions is fixed.
+
+Therefore EAGLE reuses one lightweight draft module in a loop: each predicted token feeds back in to produce the next.
+
+That recurrence lets a single module draft as many positions as inference needs.
+
+But drafting at the token level is hard: language is discrete.
+
+So EAGLE drafts at the feature level instead.
+
+Those high-level feature sequences are easier to extrapolate than the token sequence.
+
+Yet the next feature is inherently uncertain.
+
+It depends not only on the previous feature but also on which candidate token is actually sampled.
+
+EAGLE conditions the drafter on both the previous feature and the token that was actually sampled.
+
+The feature carries the model's continuous state, while the sampled token resolves which discrete path the generation took.
+
+A regression loss teaches the drafter to match the target's next feature.
+
+With that, the drafter can keep going for several steps without drifting off.
+
+But EAGLE's draft tree has a fixed shape.
+
+At every step, it grows the same branching pattern, regardless of the context.
+
+That wastes work.
+
+For example, after “ten plus two,” both “equals” and “plus” remain plausible next-token candidates.
+
+But once we see the prefix "ten plus two equals", the next token is almost certainly "one".
+
+A static tree still spends a branch on an irrelevant token "three"—almost surely wrong.
+
+EAGLE-2 makes the tree context-aware: it expands when the next token is uncertain, and stays narrow when it is obvious.
+
+When the prefix is "ten plus two", it branches out and adds two candidates.
+
+When the prefix is “ten plus two equals,” EAGLE-2 keeps the high-confidence path “one,” then “two.”
+
+EAGLE-2 requires no additional training and does not change the target model's output.
+
+By dynamically shaping the draft, we achieve a 20-to-40-percent speedup over EAGLE.
+
+Yet EAGLE and EAGLE-2 both train the drafter to reproduce the target's top-layer feature.
+
+This feature is already specialized for the immediate next token—useful for one step, but restrictive for many.
+
+EAGLE-3 goes further: it drops that feature-regression target, predicts tokens directly, and fuses lower, middle, and upper layers.
+
+Across the paper's evaluated models and tasks, EAGLE-3 reaches up to 6.5 times the baseline speed and about a 1.4-times improvement over EAGLE-2.
+
+But each extra draft is another pass through that recurrent module.
+
+### [Scene 5: DFlash]
+
+Therefore DFlash drafts the whole block in one forward pass.
+
+Start from the last token the large model already accepted.
+
+Keep it as an anchor, and put masks in every slot we still need to guess.
+
+We then process this masked sequence using a small stack of bidirectional attention and MLP layers.
+
+One forward pass yields a hidden state at every masked position, allowing us to sample the whole block in a single shot.
+
+That is parallel masked-token prediction: one pass, not an autoregressive next-token loop.
+
+The target model's hidden features already encode useful information about the verified prefix and what may follow it.
+
+If we only take the fused feature from the last token and feed it in as an extra input, two things go wrong.
+
+First, that is just one position.
+
+The rest of the prefix never reaches the draft model.
+
+Second, as we go deeper into the stack, an input added only at the bottom fades away.
+
+That is the key move: DFlash collects target-layer features for every verified prefix position.
+
+It turns them into keys and values, and injects them into each draft layer's KV cache.
+
+This lets the draft model see the full context of the verified prefix, instead of just a single position.
+
+Now each layer can still see the target's context, while the draft heads fill in the masks.
+
+The large model still verifies the block, so the final output remains unchanged.
+
+In the DFlash paper's evaluated models and tasks, DFlash achieves up to 6× lossless acceleration in its best results and reaches up to about 2.5× EAGLE-3's speedup.
+
+But its positions still choose tokens independently, so a block can be locally plausible and globally incoherent.
+
+### [Scene 5: DFlash 2 — Keep Drafting Parallel]
+
+Each pick can look fine in isolation.
+
+Together, they do not.
+
+The prefix is already verified: "The quick brown fox".
+
+For each of the five masked token positions to be predicted, the model produces a probability distribution over possible next tokens. 
+
+For simplicity, we show the top three candidate tokens at each position.
+
+If we simply take the top pick at each slot, the path does not make sense.
+
+"Jumps fast the some fox" is not a sentence.
+
+Two neighbors can even pick the same word, and that stutter dies the moment the large model verifies.
+
+The right tokens are usually already on those short lists.
+
+The core challenge is to select a plausible, coherent sequence.
+
+So we walk the candidates rather than grabbing the most probable tokens at every position.
+
+Suppose we have already accepted "jumps".
+
+The next position offers "fast", "over", and "at".
+
+DFlash 2 scores each candidate with two terms.
+
+The first term, U_t(b), is DFlash's original logit for candidate b at position t.
+
+That is not enough.
+
+"Over" has to follow "jumps", not just look good in isolation.
+
+So we also score how well each candidate b sits after the token a we already picked.
+
+A full vocabulary-by-vocabulary table would mean storing billions of pair scores.
+
+Therefore, DFlash 2 uses two learned linear transformations to embed the predecessor a and the candidate b into 256-dimensional vectors, A(a) and B(b).
+
+After a context-dependent gate reweights the predecessor vector, the resulting vector's inner product with the candidate vector quantifies their compatibility.
+
+We can also add the context-dependent gate to reweight the embedding vector.
+
+The total score is S_t(a,b) = U_t(b) + C_t(a,b).
+
+One score, two signals: plausibility and compatibility.
+
+Every adjacent pair in the block can be scored in one shot.
+
+The only sequential work is a short walk over those scores, starting from the last verified token.
+
+The target still verifies, so the output distribution does not change.
+
+That is the path selector: it traces a compatible route through the candidates.
+
+Path selection fixes which candidate we choose—but what if the token we need never enters the list?
+
+Even an oracle still gets worse toward the end of the block.
+
+Top-1 recall falls from 85.4 to 72.9 percent from position 0 to position 6, and Top-16 recall falls from 99.5 to 87.8 percent.
+
+The candidates themselves are running out.
+
+No selector can invent a token that never made the list.
+
+That is suffix decay, and it is a backbone problem, not a selector problem.
+
+Autoregressive drafting is slow but locally consistent; parallel drafting is fast but loses that consistency.
+
+Therefore, DFlash 2 splits the jobs: attention keeps reading the long-range prefix, and a small convolution handles local mixing inside the block.
+
+Before and after each attention and each MLP, we add a depthwise convolutional layer.
+
+Call the input x and the output y.
+
+For every position t, y_t mixes x_t with x_{t-1} using learned coefficients k0 and k1.
+
+At the first draft position, the mix reaches back to the last verified token.
+
+From the equations, wee see that the feature mixing with convolution is fully parallel.
+
+We can further improve the capacity by making the mixing weights adaptive. 
+
+Here, the weights consist of a base kernerl plus a correction from the current hidden state. 
+
+All of this still runs in parallel.
+
+No token waits for the one before it to be sampled.
+
+Across five benchmarks on Qwen3.5-4B, DFlash 2 raises mean acceptance length from DFlash's 4.92 tokens to 5.97.
+
+Speculative decoding began as a draft-and-verify approach, but it has rapidly progressed: enhancing draft quality, unifying the draft and target models, learning to predict future tokens during pretraining, making sequential forecasts of upcoming features, and, ultimately, enabling fully parallel drafting.
+
+All these advances have made inference much more efficient. 
+
+Thanks for watching and I will see you next time.
